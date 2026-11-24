@@ -41,6 +41,14 @@ func LogTracying(fullLogging TracingDetails, rt http.RoundTripper) http.RoundTri
 		fullLogging.Method = req.Method
 		fullLogging.UserAgent = req.UserAgent()
 		fullLogging.StartedAt = time.Now()
+		// fullLogging 在闭包里被多条出站请求复用：随内容变化的引用/投影字段必须逐请求
+		// 重置，否则上一条请求的大响应引用/摘要会串到本条（本条内容未采集或未超阈值时）。
+		fullLogging.BodyBlob = nil
+		fullLogging.RespBlob = nil
+		fullLogging.BodyBytes = 0
+		fullLogging.RespBytes = 0
+		fullLogging.RespPrefix = nil
+		fullLogging.RespDigest = ""
 		uri := req.RequestURI
 		if uri == "" {
 			uri = req.URL.String()
@@ -69,6 +77,15 @@ func LogTracying(fullLogging TracingDetails, rt http.RoundTripper) http.RoundTri
 			}
 			fullLogging.Body = reqbody
 			fullLogging.BodyEnc = DetectPayloadEncoding(reqbody)
+			// 2026-11-23 批次 C：出站请求体此前从不外置，大 body 会继续内联进 stream
+			// 与 DuckDB。这里按 thresholdBody 兜底外置；落盘成功后记录只保留引用，
+			// 写失败保持内联（与入站/现有失败策略一致）。SpillIfLarge 会登记 ctx 上的
+			// BlobRefs（未挂载时静默忽略），不改变已有 tracing 字段。
+			if ref := SpillIfLarge(req.Context(), "body", reqbody, fullLogging.Optionname); ref != nil {
+				fullLogging.BodyBlob = ref
+				fullLogging.Body = nil
+				fullLogging.BodyEnc = PayloadEncodingEmpty
+			}
 		}
 
 		res, err = rt.RoundTrip(req)
@@ -97,8 +114,25 @@ func LogTracying(fullLogging TracingDetails, rt http.RoundTripper) http.RoundTri
 			if enabled {
 				respdetails, dumpErr = DumpRespBody(res)
 				if dumpErr == nil && len(respdetails) > 0 {
-					fullLogging.Resp = respdetails
-					fullLogging.RespEnc = DetectPayloadEncoding(respdetails)
+					// 2026-11-23 批次 C：出站响应此前没有 spill（Shopify/欣物云等约
+					// 50 MiB/天继续内联）。按 thresholdResp 外置，并在内容还在内存里时
+					// 算好 prefix/digest（spill 成功后 respdetails 只剩引用）。
+					// 先按同一套阈值判断，避免给未达阈值的小响应白算摘要。
+					var prefix []byte
+					var digest string
+					if shouldSpill("resp", respdetails) {
+						prefix, digest = Summarize(fullLogging.Optionname, respdetails)
+					}
+					if ref := SpillIfLarge(req.Context(), "resp", respdetails, fullLogging.Optionname); ref != nil {
+						fullLogging.RespBlob = ref
+						fullLogging.RespPrefix = prefix
+						fullLogging.RespDigest = digest
+						fullLogging.Resp = nil
+						fullLogging.RespEnc = PayloadEncodingEmpty
+					} else {
+						fullLogging.Resp = respdetails
+						fullLogging.RespEnc = DetectPayloadEncoding(respdetails)
+					}
 				}
 			}
 			if dumpErr != nil || res.StatusCode >= 400 {

@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mehrabr/duckcall"
 	"github.com/mehrabr/duckcall/wire"
@@ -295,6 +296,10 @@ func (s *DuckDBBatchService) dialLocked(ctx context.Context) error {
 	if err := s.ensureTracingBlobColumns(ctx); err != nil {
 		return err
 	}
+	// 2026-11-23 批次 B：内容体积/检索投影列（body_bytes / resp_bytes / resp_prefix / resp_digest）。
+	if err := s.ensureTracingSummaryColumns(ctx); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -310,11 +315,34 @@ var tracingBlobColumns = []struct{ name, ddl string }{
 	{"resp_blob_sha256", "VARCHAR"},
 }
 
+// tracingSummaryColumns 是 monitor_tracing 的「内容体积 + 检索投影」列（2026-11-23 批次 B）：
+//   - body_bytes / resp_bytes：实际内容字节数（内联=len(内容)；外置=BlobRef.Size），
+//     供落库/查询按体积过滤，避免扫 BLOB；
+//   - resp_prefix / resp_digest：只对外置的大响应填充的前缀文本与业务键摘要（k=v 行）。
+//
+// 列名与顺序必须与 tracingColumns / buildTracingInsert 保持一致。
+var tracingSummaryColumns = []struct{ name, ddl string }{
+	{"body_bytes", "BIGINT"},
+	{"resp_bytes", "BIGINT"},
+	{"resp_prefix", "VARCHAR"},
+	{"resp_digest", "VARCHAR"},
+}
+
 // ensureTracingBlobColumns 幂等补齐 monitor_tracing 的外置引用列。
-// 在持有 s.mu 的前提下由 dialLocked 调用，因此这里直接用 s.conn，不能再走 exec/queryValue（会自锁）。
 func (s *DuckDBBatchService) ensureTracingBlobColumns(ctx context.Context) error {
+	return s.ensureTracingColumns(ctx, tracingBlobColumns)
+}
+
+// ensureTracingSummaryColumns 幂等补齐 monitor_tracing 的体积/检索投影列。
+func (s *DuckDBBatchService) ensureTracingSummaryColumns(ctx context.Context) error {
+	return s.ensureTracingColumns(ctx, tracingSummaryColumns)
+}
+
+// ensureTracingColumns 幂等补齐一组列（information_schema 判存在 → ALTER TABLE ADD COLUMN）。
+// 在持有 s.mu 的前提下由 dialLocked 调用，因此这里直接用 s.conn，不能再走 exec/queryValue（会自锁）。
+func (s *DuckDBBatchService) ensureTracingColumns(ctx context.Context, columns []struct{ name, ddl string }) error {
 	table := s.config.TablePrefix + "monitor_tracing"
-	for _, col := range tracingBlobColumns {
+	for _, col := range columns {
 		sql := "SELECT count(*) FROM information_schema.columns WHERE table_name = " +
 			sqlString(table) + " AND column_name = " + sqlString(col.name)
 		res, err := s.conn.Query(ctx, sql)
@@ -343,7 +371,7 @@ func (s *DuckDBBatchService) ensureTracingBlobColumns(ctx context.Context) error
 		if err := drain(ctx, ares); err != nil {
 			return fmt.Errorf("duckdb add column %s: %w", col.name, err)
 		}
-		zap.L().Info("duckdb added tracing blob column",
+		zap.L().Info("duckdb added tracing column",
 			zap.String("table", table), zap.String("column", col.name))
 	}
 	return nil
@@ -378,7 +406,8 @@ func (s *DuckDBBatchService) ddlStatements() []string {
 			"resp BLOB, resp_enc VARCHAR, client_ip VARCHAR, user_agent VARCHAR, " +
 			"device VARCHAR, tenant VARCHAR, operator VARCHAR, " +
 			"body_blob_ref VARCHAR, body_blob_size BIGINT, body_blob_sha256 VARCHAR, " +
-			"resp_blob_ref VARCHAR, resp_blob_size BIGINT, resp_blob_sha256 VARCHAR)",
+			"resp_blob_ref VARCHAR, resp_blob_size BIGINT, resp_blob_sha256 VARCHAR, " +
+			"body_bytes BIGINT, resp_bytes BIGINT, resp_prefix VARCHAR, resp_digest VARCHAR)",
 		"CREATE TABLE IF NOT EXISTS " + p + "monitor_error (" +
 			"happened_at TIMESTAMPTZ, app_name VARCHAR, app_version VARCHAR, uri VARCHAR, " +
 			"error_text VARCHAR, full_stack BLOB)",
@@ -437,7 +466,8 @@ func durationMs(d time.Duration) int64 {
 
 const tracingColumns = "(started_at, optionname, uri, method, app_name, app_version, verbosity_level, " +
 	"body, body_enc, duration_ms, status, target_id, resp, resp_enc, client_ip, user_agent, device, tenant, operator, " +
-	"body_blob_ref, body_blob_size, body_blob_sha256, resp_blob_ref, resp_blob_size, resp_blob_sha256)"
+	"body_blob_ref, body_blob_size, body_blob_sha256, resp_blob_ref, resp_blob_size, resp_blob_sha256, " +
+	"body_bytes, resp_bytes, resp_prefix, resp_digest)"
 
 // buildTracingInsert 构造批量 INSERT（含表名前缀）。
 func buildTracingInsert(prefix string, trs []monitor.TracingDetails) string {
@@ -451,7 +481,7 @@ func buildTracingInsert(prefix string, trs []monitor.TracingDetails) string {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		fmt.Fprintf(&b, "(%s, %s, %s, %s, %s, %s, %d, %s, %s, %d, %d, %d, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+		fmt.Fprintf(&b, "(%s, %s, %s, %s, %s, %s, %d, %s, %s, %d, %d, %d, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
 			tsLiteral(tr.StartedAt), sqlString(tr.Optionname), sqlString(tr.Uri), sqlString(tr.Method),
 			sqlString(tr.AppName), sqlString(tr.AppVersion), int(tr.VerbosityLevel),
 			blobLiteral(tr.Body), sqlString(tr.BodyEnc), durationMs(tr.Durtion),
@@ -459,7 +489,9 @@ func buildTracingInsert(prefix string, trs []monitor.TracingDetails) string {
 			sqlString(tr.ClientIP), sqlString(tr.UserAgent), sqlString(tr.Device),
 			sqlString(tr.Tenant), sqlString(tr.Operator),
 			blobRefLiteral(tr.BodyBlob), blobSizeLiteral(tr.BodyBlob), blobSHA256Literal(tr.BodyBlob),
-			blobRefLiteral(tr.RespBlob), blobSizeLiteral(tr.RespBlob), blobSHA256Literal(tr.RespBlob))
+			blobRefLiteral(tr.RespBlob), blobSizeLiteral(tr.RespBlob), blobSHA256Literal(tr.RespBlob),
+			bodyBytesLiteral(tr), respBytesLiteral(tr),
+			respPrefixLiteral(tr.RespPrefix), respDigestLiteral(tr.RespDigest))
 	}
 	return b.String()
 }
@@ -515,6 +547,50 @@ func blobSHA256Literal(ref *monitor.BlobRef) string {
 		return "NULL"
 	}
 	return sqlString(ref.SHA256)
+}
+
+// bodyBytesLiteral / respBytesLiteral 返回实际内容字节数（无内容时 NULL）。
+//
+// 取值优先级与生产者一致：生产端显式填的 BodyBytes/RespBytes（>0）→ 内联内容长度 →
+// 外置引用携带的 Size。这样两条写入路径（内联/外置）都能得到同一口径的字节数，
+// 查询侧可只靠该列过滤体积，不必解 BLOB。
+func bodyBytesLiteral(tr monitor.TracingDetails) string {
+	return contentBytesLiteral(tr.BodyBytes, tr.Body, tr.BodyBlob)
+}
+
+func respBytesLiteral(tr monitor.TracingDetails) string {
+	return contentBytesLiteral(tr.RespBytes, tr.Resp, tr.RespBlob)
+}
+
+func contentBytesLiteral(sizeHint int64, inline []byte, ref *monitor.BlobRef) string {
+	if sizeHint > 0 {
+		return strconv.FormatInt(sizeHint, 10)
+	}
+	if len(inline) > 0 {
+		return strconv.Itoa(len(inline))
+	}
+	if ref != nil && ref.Path != "" {
+		return strconv.FormatInt(ref.Size, 10)
+	}
+	return "NULL"
+}
+
+// respPrefixLiteral 把大响应前缀写成 VARCHAR：仅合法 UTF-8 文本才写（非法字节写 NULL，
+// 避免把二进制内容塞进文本检索列）；空前缀写 NULL（只有外置的大响应才有前缀）。
+func respPrefixLiteral(prefix []byte) string {
+	if len(prefix) == 0 || !utf8.Valid(prefix) {
+		return "NULL"
+	}
+	return sqlString(string(prefix))
+}
+
+// respDigestLiteral 把业务键摘要（k=v 行）写成 VARCHAR；空摘要（未命中白名单/非 JSON/小响应）
+// 写 NULL，让 `resp_digest IS NOT NULL` 能准确筛出「有大响应摘要」的行。
+func respDigestLiteral(digest string) string {
+	if digest == "" {
+		return "NULL"
+	}
+	return sqlString(digest)
 }
 
 const errorColumns = "(happened_at, app_name, app_version, uri, error_text, full_stack)"

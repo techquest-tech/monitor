@@ -88,6 +88,7 @@ func TestBuildTracingInsertIncludesBlobColumns(t *testing.T) {
 	for _, col := range []string{
 		"body_blob_ref", "body_blob_size", "body_blob_sha256",
 		"resp_blob_ref", "resp_blob_size", "resp_blob_sha256",
+		"body_bytes", "resp_bytes", "resp_prefix", "resp_digest",
 	} {
 		if !strings.Contains(sql, col) {
 			t.Errorf("INSERT 缺少列 %s", col)
@@ -102,6 +103,110 @@ func TestBuildTracingInsertIncludesBlobColumns(t *testing.T) {
 	values := sql[strings.Index(sql, "VALUES ("):]
 	if got := strings.Count(values[:strings.LastIndex(values, ")")], ",") + 1; got != cols {
 		t.Errorf("列数 %d != 值个数 %d", cols, got)
+	}
+}
+
+// TestSummaryLiterals 覆盖 2026-11-23 批次 B 新增列的取值规则：
+// body_bytes/resp_bytes 优先级、resp_prefix 的 UTF-8 校验、resp_digest 的空值语义。
+func TestSummaryLiterals(t *testing.T) {
+	// 字节数：显式 hint > 内联长度 > 外置引用 Size > NULL。
+	if got := contentBytesLiteral(10, []byte("abc"), nil); got != "10" {
+		t.Errorf("显式 size 应优先: %s", got)
+	}
+	if got := contentBytesLiteral(0, []byte("abc"), &monitor.BlobRef{Size: 99}); got != "3" {
+		t.Errorf("内联长度应优先于引用 Size: %s", got)
+	}
+	if got := contentBytesLiteral(0, nil, &monitor.BlobRef{Path: "p", Size: 99}); got != "99" {
+		t.Errorf("外置引用应回落到 Size: %s", got)
+	}
+	if got := contentBytesLiteral(0, nil, &monitor.BlobRef{}); got != "NULL" {
+		t.Errorf("无内容应 NULL: %s", got)
+	}
+	if got := bodyBytesLiteral(monitor.TracingDetails{Body: []byte("abcd")}); got != "4" {
+		t.Errorf("bodyBytesLiteral = %s", got)
+	}
+	if got := respBytesLiteral(monitor.TracingDetails{RespBlob: &monitor.BlobRef{Path: "p", Size: 2048}}); got != "2048" {
+		t.Errorf("respBytesLiteral = %s", got)
+	}
+
+	// 前缀：合法 UTF-8 文本按字符串写；空/非法字节写 NULL。
+	if got := respPrefixLiteral([]byte("中文prefix")); got != "'中文prefix'" {
+		t.Errorf("respPrefixLiteral(utf8) = %s", got)
+	}
+	if got := respPrefixLiteral(nil); got != "NULL" {
+		t.Errorf("respPrefixLiteral(nil) = %s", got)
+	}
+	if got := respPrefixLiteral([]byte{0xff, 0xfe}); got != "NULL" {
+		t.Errorf("respPrefixLiteral(非法 UTF-8) = %s", got)
+	}
+
+	// 摘要：非空按字符串写（转义单引号）；空写 NULL。
+	if got := respDigestLiteral("sku=A'1\nqty=3"); got != "'sku=A''1\nqty=3'" {
+		t.Errorf("respDigestLiteral = %q", got)
+	}
+	if got := respDigestLiteral(""); got != "NULL" {
+		t.Errorf("respDigestLiteral(空) = %s", got)
+	}
+}
+
+// TestBuildTracingInsertSummaryColumns 确认新列真的写进 INSERT，且取值来自 TracingDetails。
+func TestBuildTracingInsertSummaryColumns(t *testing.T) {
+	sql := buildTracingInsert("prd_", []monitor.TracingDetails{
+		{
+			Optionname: "/scan.InventoryService/Submit",
+			Body:       []byte("body-7b"),
+			RespPrefix: []byte(`{"sku":"A1"`),
+			RespDigest: "sku=A1\nqty=3",
+		},
+		{
+			Optionname: "/scan.ScanService/LoadCartonSummary",
+			BodyBytes:  1234,
+			RespBytes:  98765,
+			RespBlob:   &monitor.BlobRef{Key: "fileroot", Path: "traceblob/2026/11/23/x.json", Size: 98765, SHA256: "aa"},
+			RespPrefix: []byte{0xff, 0xfe}, // 非法 UTF-8 → NULL
+		},
+	})
+	for _, want := range []string{
+		"body_bytes", "resp_bytes", "resp_prefix", "resp_digest",
+		"from_hex('626f64792d3762')", // 内联 body（"body-7b"）仍写 BLOB，长度进 body_bytes
+		"'{\"sku\":\"A1\"'",          // resp_prefix
+		"'sku=A1\nqty=3'",            // resp_digest
+		"1234",                       // 显式 BodyBytes
+		"98765",                      // 显式 RespBytes（同时覆盖引用 Size）
+		"'fileroot:traceblob/2026/11/23/x.json'",
+	} {
+		if !strings.Contains(sql, want) {
+			t.Errorf("INSERT 缺少 %q:\n%s", want, sql)
+		}
+	}
+	// 第二行的 prefix 非法 UTF-8 → 必须 NULL（不能把二进制写进 VARCHAR）。
+	if strings.Contains(sql, "from_hex('fffe')") {
+		t.Errorf("非法 UTF-8 的 resp_prefix 不应写入: %s", sql)
+	}
+}
+
+// TestDDLIncludesSummaryColumns 确认建表语句含新列，且顺序与 tracingColumns 一致
+// （老表由 ensureTracingSummaryColumns 幂等补列，这里校验 CREATE TABLE 分支）。
+func TestDDLIncludesSummaryColumns(t *testing.T) {
+	s := &DuckDBBatchService{config: &Config{TablePrefix: "prd_"}}
+	ddl := strings.Join(s.ddlStatements(), "\n")
+	wantDDL := "body_bytes BIGINT, resp_bytes BIGINT, resp_prefix VARCHAR, resp_digest VARCHAR"
+	if !strings.Contains(ddl, wantDDL) {
+		t.Fatalf("CREATE TABLE 缺少新列: %s", ddl)
+	}
+	last := -1
+	for _, col := range tracingSummaryColumns {
+		idx := strings.Index(tracingColumns, col.name)
+		if idx < 0 {
+			t.Fatalf("tracingColumns 缺少列 %s", col.name)
+		}
+		if idx <= last {
+			t.Fatalf("tracingColumns 列顺序与 tracingSummaryColumns 不一致: %s", col.name)
+		}
+		last = idx
+		if !strings.Contains(ddl, col.name+" "+col.ddl) {
+			t.Errorf("CREATE TABLE 缺列定义 %s %s", col.name, col.ddl)
+		}
 	}
 }
 

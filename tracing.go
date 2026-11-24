@@ -45,6 +45,12 @@ type TracingDetails struct {
 	// 读取方按引用回源取内容（见 BlobRef 注释）。
 	BodyBlob *BlobRef
 	RespBlob *BlobRef
+	// BodyBytes/RespBytes：原始内容字节数（供落库/查询按体积过滤，避免扫 BLOB）。
+	BodyBytes int64
+	RespBytes int64
+	// RespPrefix/RespDigest：仅"大响应"填充；prefix 为前 N 字节文本，digest 为业务键摘要（k=v 行）。
+	RespPrefix []byte
+	RespDigest string
 	// Props     map[string]interface{}
 }
 

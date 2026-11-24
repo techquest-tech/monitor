@@ -165,8 +165,15 @@ func (tr *GinTracingService) LogfullRequestDetails(c *gin.Context) {
 		reqcache = nil
 	}
 
-	// 业务没有自行落盘登记引用时，按大小兜底外溢（tracing.blob.threshold，缺省 128 KiB）：
+	// 业务没有自行落盘登记引用时，按大小兜底外溢（tracing.blob.thresholdBody/Resp）：
 	// 内容写入 storage 留档待查，记录只保留引用；写失败则保留原内容（见 spill.go）。
+	//
+	// 2026-11-23 批次 C：外置的大响应要顺带留可检索投影（resp_prefix/resp_digest）。
+	// 投影必须在内容还在内存里时计算——SpillIfLarge 成功后 respcache 会被清空；
+	// body 不做摘要（只兜底导入/上传类大包，走 ref 即可）。
+	var respPrefix []byte
+	var respDigest string
+
 	if bodyRef == nil && len(reqcache) > 0 {
 		if ref := SpillIfLarge(c.Request.Context(), "body", reqcache, matchedUrl); ref != nil {
 			bodyRef = ref
@@ -174,8 +181,16 @@ func (tr *GinTracingService) LogfullRequestDetails(c *gin.Context) {
 		}
 	}
 	if respRef == nil && len(respcache) > 0 {
+		// 投影只对外置的大响应有意义：先按同一套阈值判断，避免给每条小响应白算摘要。
+		var prefix []byte
+		var digest string
+		if shouldSpill("resp", respcache) {
+			prefix, digest = Summarize(matchedUrl, respcache)
+		}
 		if ref := SpillIfLarge(c.Request.Context(), "resp", respcache, matchedUrl); ref != nil {
 			respRef = ref
+			respPrefix = prefix
+			respDigest = digest
 			respcache = nil
 		}
 	}
@@ -196,6 +211,8 @@ func (tr *GinTracingService) LogfullRequestDetails(c *gin.Context) {
 		Resp:           respcache,
 		RespEnc:        DetectPayloadEncoding(respcache),
 		RespBlob:       respRef,
+		RespPrefix:     respPrefix,
+		RespDigest:     respDigest,
 		ClientIP:       c.ClientIP(),
 		UserAgent:      c.Request.UserAgent(),
 		Device:         c.GetHeader("deviceID"),
