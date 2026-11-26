@@ -27,7 +27,7 @@ import (
 // chan adaptor 不变。
 func EnableRedisAdaptors(service messaging.MessagingService) {
 	logger := zap.L()
-	redis, ok := service.(*messaging.DefaultMessgingService)
+	redis, ok := service.(messaging.RedisStreamsBackend)
 	if !ok {
 		logger.Warn("messaging service is not redis-backed, keep in-process chan adaptors")
 		return
