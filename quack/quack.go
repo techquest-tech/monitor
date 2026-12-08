@@ -180,6 +180,9 @@ func isTransportErr(err error) bool {
 		"no such catalog",
 		"Catalog has been invalidated",
 		"Unsupported protocol",
+		// 服务端重启/会话被回收：客户端持有的 connection id 已不存在
+		// （2026-12-08 newVM 事故：duckdb-quack2 重启后读写一起停摆）。
+		"Invalid connection id",
 	} {
 		if strings.Contains(msg, pat) {
 			return true
